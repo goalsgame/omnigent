@@ -68,6 +68,37 @@ async def _refuses_disabled_thinking(
     return b"between_tools" in body
 
 
+# Statuses whose body describes the request, never the credential.
+_EXPLAINED_REFUSALS = frozenset({400, 404, 413, 422})
+
+
+async def _upstream_error_message(response: httpx.Response, limit: int = 1000) -> str:
+    """The provider's explanation for a refused request, cut to ``limit`` characters."""
+    body = bytearray()
+    try:
+        async for chunk in response.aiter_bytes():
+            body.extend(chunk)
+            if len(body) >= 16 * 1024:
+                break
+    except (httpx.HTTPError, RuntimeError):
+        pass
+    text = body.decode("utf-8", "replace").strip()
+    try:
+        error = json.loads(text).get("error")
+    except (ValueError, AttributeError):
+        error = None
+    if isinstance(error, dict):
+        message = str(error.get("message") or "")
+        metadata = error.get("metadata")
+        raw = metadata.get("raw") if isinstance(metadata, dict) else None
+        if raw:
+            message = f"{message}: {raw}" if message else str(raw)
+        text = message or text
+    elif isinstance(error, str):
+        text = error
+    return text[:limit]
+
+
 SERVER_INFERENCE_HARNESSES = ("openai-agents", "pi-native", "claude-native", "codex-native")
 
 
@@ -892,9 +923,23 @@ class InferenceProxy:
                     response.status_code,
                 )
                 if response.status_code != 200:
+                    reason = (
+                        await _upstream_error_message(response)
+                        if response.status_code in _EXPLAINED_REFUSALS
+                        else ""
+                    )
+                    _logger.warning(
+                        "Inference refused session=%s model=%r status=%d reason=%s",
+                        session_id,
+                        payload["model"],
+                        response.status_code,
+                        reason,
+                    )
                     raise HTTPException(
                         429 if response.status_code == 429 else 502,
-                        "Inference provider rejected the request",
+                        f"Inference provider rejected the request: {reason[:300]}"
+                        if reason
+                        else "Inference provider rejected the request",
                     )
             except BaseException as exc:
                 await cleanup()

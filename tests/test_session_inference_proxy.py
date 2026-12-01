@@ -212,6 +212,39 @@ async def test_provider_failures_release_capacity_and_hide_secrets(setup, failur
 
 
 @pytest.mark.asyncio
+async def test_provider_refusal_reason_reaches_the_client_and_log(setup, caplog):
+    service, app, conv, _, _ = setup
+
+    def upstream(request):
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "Provider returned error",
+                    "metadata": {"raw": "messages.3: tool_use ids must be unique"},
+                }
+            },
+        )
+
+    service.transport = httpx.MockTransport(upstream)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="https://server.example"
+    ) as client:
+        token = await access(client, service, conv)
+        with caplog.at_level("WARNING", logger="omnigent.server.inference_proxy"):
+            response = await client.post(
+                "/v1/inference/sessions/session/responses",
+                json={"model": "model-a"},
+                headers={"Authorization": "Bearer " + token},
+            )
+    reason = "Provider returned error: messages.3: tool_use ids must be unique"
+    assert response.status_code == 502
+    assert response.json() == {"detail": f"Inference provider rejected the request: {reason}"}
+    assert reason in caplog.text
+    assert service.active_requests == 0
+
+
+@pytest.mark.asyncio
 async def test_openrouter_exchange_failure_reason_reaches_the_client(setup):
     from omnigent.server.openrouter_wif import OpenRouterWIFError
 
