@@ -245,6 +245,41 @@ async def test_provider_refusal_reason_reaches_the_client_and_log(setup, caplog)
 
 
 @pytest.mark.asyncio
+async def test_stalled_refusal_body_falls_back_to_the_bare_refusal(setup, monkeypatch):
+    import asyncio
+
+    from omnigent.server import inference_proxy
+
+    service, app, conv, _, _ = setup
+    closed = asyncio.Event()
+
+    class Stalled(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"error": '
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            closed.set()
+
+    monkeypatch.setattr(inference_proxy, "_REFUSAL_READ_SECONDS", 0.05)
+    service.transport = httpx.MockTransport(lambda request: httpx.Response(400, stream=Stalled()))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="https://server.example"
+    ) as client:
+        token = await access(client, service, conv)
+        response = await client.post(
+            "/v1/inference/sessions/session/responses",
+            json={"model": "model-a"},
+            headers={"Authorization": "Bearer " + token},
+        )
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Inference provider rejected the request"}
+    assert closed.is_set()
+    assert service.active_requests == 0
+    assert not service.active_sessions
+
+
+@pytest.mark.asyncio
 async def test_openrouter_exchange_failure_reason_reaches_the_client(setup):
     from omnigent.server.openrouter_wif import OpenRouterWIFError
 
@@ -1089,6 +1124,66 @@ async def test_asgi_disconnect_cancels_upstream_header_wait_and_releases_capacit
             assert response.status_code == 200, response.text
         finally:
             await comm.wait(timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_asgi_disconnect_during_refusal_body_releases_capacity(setup):
+    import asyncio
+
+    from asgiref.testing import ApplicationCommunicator
+
+    service, app, conv, _, _ = setup
+    started, closed = asyncio.Event(), asyncio.Event()
+
+    class Stalled(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            started.set()
+            yield b'{"error": '
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            closed.set()
+
+    service.transport = httpx.MockTransport(lambda request: httpx.Response(400, stream=Stalled()))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="https://server.example"
+    ) as client:
+        token = await access(client, service, conv)
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "https",
+        "path": "/v1/inference/sessions/session/responses",
+        "raw_path": b"/v1/inference/sessions/session/responses",
+        "query_string": b"",
+        "root_path": "",
+        "server": ("server.example", 443),
+        "client": ("127.0.0.1", 1234),
+        "headers": [
+            (b"authorization", ("Bearer " + token).encode()),
+            (b"content-type", b"application/json"),
+        ],
+    }
+    comm = ApplicationCommunicator(app, scope)
+    await comm.send_input(
+        {
+            "type": "http.request",
+            "body": json.dumps({"model": "model-a"}).encode(),
+            "more_body": False,
+        }
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert service.active_requests == 1
+        await comm.send_input({"type": "http.disconnect"})
+        await asyncio.wait_for(closed.wait(), 2)
+        await comm.wait(timeout=2)
+        assert service.active_requests == 0
+        assert not service.active_sessions
+    finally:
+        await comm.wait(timeout=2)
 
 
 @pytest.mark.parametrize("shadow", ["omnigent.py", "omnigent/__init__.py", "httpx.py"])

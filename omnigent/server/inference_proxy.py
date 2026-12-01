@@ -70,6 +70,7 @@ async def _refuses_disabled_thinking(
 
 # Statuses whose body describes the request, never the credential.
 _EXPLAINED_REFUSALS = frozenset({400, 404, 413, 422})
+_REFUSAL_READ_SECONDS = 5
 
 
 async def _upstream_error_message(response: httpx.Response, limit: int = 1000) -> str:
@@ -835,8 +836,10 @@ class InferenceProxy:
                     provider_headers["anthropic-beta"] = beta
                 client = self._upstream_client()
 
+                refusal = ""
+
                 async def setup_upstream():
-                    nonlocal upstream
+                    nonlocal upstream, refusal
                     try:
                         if selected.kind == "openrouter":
                             credential = await self.broker.credential()
@@ -888,6 +891,12 @@ class InferenceProxy:
                             ),
                             stream=True,
                         )
+                    if upstream.status_code in _EXPLAINED_REFUSALS:
+                        try:
+                            async with asyncio.timeout(_REFUSAL_READ_SECONDS):
+                                refusal = await _upstream_error_message(upstream)
+                        except TimeoutError:
+                            refusal = ""
 
                 async def disconnected():
                     while True:
@@ -923,11 +932,7 @@ class InferenceProxy:
                     response.status_code,
                 )
                 if response.status_code != 200:
-                    reason = (
-                        await _upstream_error_message(response)
-                        if response.status_code in _EXPLAINED_REFUSALS
-                        else ""
-                    )
+                    reason = refusal
                     _logger.warning(
                         "Inference refused session=%s model=%r status=%d reason=%s",
                         session_id,
