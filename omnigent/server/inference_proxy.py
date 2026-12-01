@@ -73,8 +73,10 @@ _EXPLAINED_REFUSALS = frozenset({400, 404, 413, 422})
 _REFUSAL_READ_SECONDS = 5
 
 
-async def _upstream_error_message(response: httpx.Response, limit: int = 1000) -> str:
-    """The provider's explanation for a refused request, cut to ``limit`` characters."""
+async def _upstream_error_message(
+    response: httpx.Response, secrets: tuple[str, ...] = (), limit: int = 1000
+) -> str:
+    """The provider's explanation for a refused request, with ``secrets`` redacted, cut to ``limit`` characters."""
     body = bytearray()
     try:
         async for chunk in response.aiter_bytes():
@@ -97,6 +99,9 @@ async def _upstream_error_message(response: httpx.Response, limit: int = 1000) -
         text = message or text
     elif isinstance(error, str):
         text = error
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "[redacted]")
     return text[:limit]
 
 
@@ -894,7 +899,9 @@ class InferenceProxy:
                     if upstream.status_code in _EXPLAINED_REFUSALS:
                         try:
                             async with asyncio.timeout(_REFUSAL_READ_SECONDS):
-                                refusal = await _upstream_error_message(upstream)
+                                refusal = await _upstream_error_message(
+                                    upstream, (upstream_token,)
+                                )
                         except TimeoutError:
                             refusal = ""
 

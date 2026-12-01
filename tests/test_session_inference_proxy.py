@@ -245,6 +245,34 @@ async def test_provider_refusal_reason_reaches_the_client_and_log(setup, caplog)
 
 
 @pytest.mark.asyncio
+async def test_provider_refusal_reason_never_carries_the_upstream_credential(setup, caplog):
+    service, app, conv, _, _ = setup
+
+    def upstream(request):
+        echoed = request.headers["authorization"]
+        return httpx.Response(
+            400,
+            json={"error": {"message": f"bad header {echoed}", "metadata": {"raw": echoed}}},
+        )
+
+    service.transport = httpx.MockTransport(upstream)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="https://server.example"
+    ) as client:
+        token = await access(client, service, conv)
+        with caplog.at_level("WARNING", logger="omnigent.server.inference_proxy"):
+            response = await client.post(
+                "/v1/inference/sessions/session/responses",
+                json={"model": "model-a"},
+                headers={"Authorization": "Bearer " + token},
+            )
+    assert response.status_code == 502
+    assert "upstream-secret" not in response.text
+    assert "upstream-secret" not in caplog.text
+    assert "[redacted]" in response.text
+
+
+@pytest.mark.asyncio
 async def test_stalled_refusal_body_falls_back_to_the_bare_refusal(setup, monkeypatch):
     import asyncio
 
