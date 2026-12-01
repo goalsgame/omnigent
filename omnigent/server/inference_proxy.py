@@ -76,7 +76,10 @@ _REFUSAL_READ_SECONDS = 5
 async def _upstream_error_message(
     response: httpx.Response, secrets: tuple[str, ...] = (), limit: int = 1000
 ) -> str:
-    """The provider's explanation for a refused request, with ``secrets`` redacted, cut to ``limit`` characters."""
+    """The provider's explanation for a refused request.
+
+    ``secrets`` are redacted, and the result is cut to ``limit`` characters.
+    """
     body = bytearray()
     try:
         async for chunk in response.aiter_bytes():
