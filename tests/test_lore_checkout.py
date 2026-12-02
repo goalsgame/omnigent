@@ -1,5 +1,6 @@
 """Workspace preservation and per-command credential refresh for Lore."""
 
+import json
 import os
 import sys
 import threading
@@ -11,7 +12,7 @@ import httpx
 import pytest
 
 from omnigent import lore_checkout as lore
-from omnigent.host.identity import HOST_TOKEN_ENV_VAR
+from omnigent.host.identity import HOST_TOKEN_ENV_VAR, MANAGED_HOST_TOKEN_HEADER
 
 
 @pytest.fixture
@@ -40,6 +41,73 @@ def test_local_host_configuration_is_unchanged(home, monkeypatch):
     lore.configure("https://server.test", "host")
     assert os.environ["PATH"] == path
     assert not (home / ".omnigent").exists()
+
+
+def _probe(monkeypatch, outcome):
+    requests = []
+
+    def get(url, **kwargs):
+        requests.append((url, kwargs))
+        if isinstance(outcome, Exception):
+            raise outcome
+        return httpx.Response(outcome, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", get)
+    return requests
+
+
+def _lore_client(home, monkeypatch):
+    client = home / "image-bin/lore"
+    client.parent.mkdir()
+    client.write_text("#!/bin/sh\nexit 0\n")
+    client.chmod(0o755)
+    monkeypatch.setenv("PATH", str(client.parent))
+    return client
+
+
+def test_configured_server_installs_wrapper_without_checkouts(home, monkeypatch):
+    client = _lore_client(home, monkeypatch)
+    requests = _probe(monkeypatch, 403)
+    lore.configure("https://server.test", "host")
+    wrapper = home / ".omnigent/lore/bin/lore"
+    assert os.access(wrapper, os.X_OK)
+    assert os.environ["PATH"].split(os.pathsep)[0] == str(wrapper.parent)
+    config = json.loads((home / ".omnigent/lore/host.json").read_text())
+    assert config["binary"] == str(client)
+    assert config["relay_url"].startswith("http://127.0.0.1:")
+    assert "host-token" not in json.dumps(config)
+    [(url, kwargs)] = requests
+    assert url == "https://server.test/v1/hosts/host/credentials/lore"
+    assert kwargs["headers"] == {MANAGED_HOST_TOKEN_HEADER: "host-token"}
+    assert "params" not in kwargs
+
+
+@pytest.mark.parametrize("outcome", [404, 401, 503, httpx.ConnectError("unreachable")])
+def test_unconfigured_server_leaves_wrapper_absent(home, monkeypatch, outcome):
+    _lore_client(home, monkeypatch)
+    _probe(monkeypatch, outcome)
+    path = os.environ["PATH"]
+    lore.configure("https://server.test", "host")
+    assert os.environ["PATH"] == path
+    assert not (home / ".omnigent/lore").exists()
+
+
+def test_image_without_lore_client_skips_server_probe(home, monkeypatch):
+    monkeypatch.setenv("PATH", str(home / "empty"))
+    _probe(monkeypatch, AssertionError("Unexpected probe"))
+    lore.configure("https://server.test", "host")
+    assert not (home / ".omnigent/lore").exists()
+
+
+def test_existing_checkout_installs_wrapper_without_server_probe(home, monkeypatch):
+    _lore_client(home, monkeypatch)
+    lore._write_json(
+        home / ".omnigent/lore/checkouts/game.json",
+        {"path": str(home / "game"), "remote": "lores://lore.test/game"},
+    )
+    _probe(monkeypatch, AssertionError("Unexpected probe"))
+    lore.configure("https://server.test", "host")
+    assert os.access(home / ".omnigent/lore/bin/lore", os.X_OK)
 
 
 def test_retained_checkout_never_fetches_or_overwrites(home, monkeypatch):

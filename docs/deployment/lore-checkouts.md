@@ -56,7 +56,12 @@ checkouts must match the recorded path, repository and requested ref, and retain
 on wake. Unrelated or changed directories are not overwritten.
 
 Managed POSIX hosts install a wrapper that obtains a fresh short-lived token for
-each Lore command through a loopback relay. The wrapper supports
+each Lore command through a loopback relay. When the runner image has the Lore CLI,
+the host installs it at startup if the session has a registered checkout or the
+server has `oidc_lore` configured, so a session started without a Lore workspace
+can still clone an allowed repository. Without either, the wrapper is not
+installed. Commands outside a registered checkout run without a managed
+credential. The wrapper supports
 `lore clone <url> [target]` (also `lore repository clone`) with `--branch` or
 `--revision`, applies the configured view, and registers successful copies for
 subsequent credential renewal. Other clone options fail explicitly. Commands in
