@@ -4,6 +4,7 @@ Uses a loopback credential API and an executable Lore test double; no cluster,
 external credentials or provider inference is required.
 """
 
+import json
 import os
 import shlex
 import subprocess
@@ -261,6 +262,98 @@ print('ok')
         result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
         assert result.returncode == 0, result.stderr
         assert (workspace / "app" / "hello.txt").read_text() == "hello"
+    finally:
+        server.shutdown()
+        server.server_close()
+        client.close()
+
+
+def test_session_without_lore_workspace_clones_allowed_repository(
+    tmp_path: Path, db_uri, monkeypatch
+):
+    base, _claims, _exchanges = test_oidc_mcp.broker.__wrapped__(db_uri, monkeypatch)
+    remote = "lores://lore.example.test/repo"
+    config = LoreConfig(base.config, {remote: "/Content\n"}, ())
+    broker = LoreDelegationBroker(config, base.oidc, base.store, base.auth, base.client)
+    broker.capture("alice@example.com", "person-sub", "original")
+    app = FastAPI()
+    app.state.lore_identity_broker = broker
+    app.include_router(
+        create_host_credentials_router(
+            _FakeHostStore("host1", "launch-token", "alice@example.com")
+        ),
+        prefix="/v1",
+    )
+    client = TestClient(app)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            response = client.get(self.path, headers=dict(self.headers))
+            self.send_response(response.status_code)
+            self.send_header("Content-Length", str(len(response.content)))
+            self.end_headers()
+            self.wfile.write(response.content)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    home = tmp_path / "home"
+    home.mkdir()
+    calls = tmp_path / "calls.jsonl"
+    binary = tmp_path / "bin/lore"
+    binary.parent.mkdir()
+    binary.write_text(f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open({str(calls)!r}, 'a') as log:
+    log.write(json.dumps([args, os.environ.get('LORE_IDENTITY_TOKEN')]) + '\\n')
+if args[0] == 'clone':
+    dest = Path(args[-1])
+    (dest / '.lore').mkdir(parents=True)
+    (dest / 'view.txt').write_text(Path(args[args.index('--view') + 1]).read_text())
+""")
+    binary.chmod(0o755)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(binary.parent) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("IS_SANDBOX", "1")
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-token")
+    try:
+        lore_checkout.configure(url, "host1")
+        wrapper = lore_checkout._home() / "bin/lore"
+        assert os.access(wrapper, os.X_OK)
+        env = dict(os.environ)
+        env.pop(HOST_TOKEN_ENV_VAR)
+
+        def run(*args: str, cwd: Path = home) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [str(wrapper), *args], cwd=cwd, env=env, capture_output=True, text=True
+            )
+
+        denied = run("clone", "lores://lore.example.test/other")
+        assert denied.returncode == lore_checkout.LoreAccessError.exit_code
+        assert not (home / "other").exists()
+        assert not calls.exists()
+
+        cloned = run("clone", remote)
+        assert cloned.returncode == 0, cloned.stderr
+        checkout = home / "repo"
+        assert (checkout / ".lore").is_dir()
+        assert (checkout / "view.txt").read_text() == "/Content\n"
+        status = run("status", cwd=checkout)
+        assert status.returncode == 0, status.stderr
+        outside = run("status")
+        assert outside.returncode == 0, outside.stderr
+        logged = [json.loads(line) for line in calls.read_text().splitlines()]
+        assert [(args[0], token) for args, token in logged] == [
+            ("clone", "access"),
+            ("status", "access"),
+            ("status", None),
+        ]
+        assert "launch-token" not in (lore_checkout._home() / "host.json").read_text()
     finally:
         server.shutdown()
         server.server_close()

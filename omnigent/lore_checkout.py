@@ -196,24 +196,51 @@ def _write_json(path: Path, value: dict) -> None:
         Path(name).unlink(missing_ok=True)
 
 
+def _lore_configured(server: str, host_id: str, host_token: str) -> bool:
+    """Return whether the server brokers Lore credentials for this managed host.
+
+    The credential route answers ``403`` to a request without a repository when
+    Lore is configured, and ``404`` when it is not.
+    """
+    try:
+        response = httpx.get(
+            server.rstrip("/") + f"/v1/hosts/{host_id}/credentials/lore",
+            headers={MANAGED_HOST_TOKEN_HEADER: host_token},
+            timeout=10,
+            follow_redirects=False,
+            trust_env=False,
+        )
+    except httpx.HTTPError:
+        return False
+    return response.status_code == 403
+
+
 def configure(server: str, host_id: str, *, relay: bool = True) -> None:
-    """Install the managed wrapper only in disposable POSIX sandboxes."""
+    """Install the managed wrapper only in disposable POSIX sandboxes.
+
+    With ``relay``, the wrapper is installed when a managed checkout exists or the
+    server has Lore configured, so a session can clone an allowed repository later.
+    """
     if os.environ.get("IS_SANDBOX") != "1" or os.name == "nt":
         return
     root = _home()
-    if relay and not any((root / "checkouts").glob("*.json")):
-        return
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
     config_path = root / "host.json"
     previous = json.loads(config_path.read_text()) if config_path.exists() else {}
     binary = _find_binary(previous.get("binary"))
     if not binary:
         return
+    token = os.environ.get(HOST_TOKEN_ENV_VAR, "")
+    if relay and (
+        not token
+        or (
+            not any((root / "checkouts").glob("*.json"))
+            and not _lore_configured(server, host_id, token)
+        )
+    ):
+        return
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
     config = {"server": server, "host_id": host_id, "binary": binary}
     if relay:
-        token = os.environ.get(HOST_TOKEN_ENV_VAR)
-        if not token:
-            return
         local = LoreCredentialRelay(server, host_id, token)
         config["relay_url"] = f"http://127.0.0.1:{local.server_port}/credential"
         threading.Thread(target=local.serve_forever, daemon=True, name="lore-credentials").start()
